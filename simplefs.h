@@ -49,16 +49,8 @@ struct simplefs_super_disk {
 	__u8  reserved[SIMPLEFS_SECTOR_SIZE - 52];
 } __attribute__((packed));
 
-struct simplefs_file_info {
-	char name[NAME_MAX + 1];
-	sector_t start_sector;
-	u32 sectors;
-	u64 ino;
-};
-
 struct simplefs_sb_info {
 	struct simplefs_super_disk disk_super;
-	struct simplefs_file_info *files;
 	u64 file_count;
 	u64 disk_sectors;
 	u32 max_name_len;
