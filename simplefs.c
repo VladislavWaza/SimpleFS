@@ -73,6 +73,12 @@ static int sfs_read_sb_sector(struct super_block *sb, sector_t sec,
         le64_to_cpu(out->sb_second_sector) != sb_second_sector)
         return -EINVAL;
 
+    if (le32_to_cpu(out->file_sectors) != max_file_sectors)
+        return -EINVAL;
+
+    if (le32_to_cpu(out->max_name_len) != max_filename_len)
+        return -EINVAL;
+
     return 1;
 }
 
@@ -95,11 +101,14 @@ static int sfs_write_sb_sector(struct super_block *sb, sector_t sec,
     return 0;
 }
 
-static u64 sfs_calc_file_count(sector_t disk_secs)
+static u64 sfs_calc_file_count(sector_t disk_secs, u32 file_sectors)
 {
-    u64 countA = sb_first_sector / max_file_sectors;
-    u64 countB = (sb_second_sector - sb_first_sector - 1) / max_file_sectors;
-    u64 countC = (disk_secs - sb_second_sector - 1) / max_file_sectors;
+    if(!disk_secs || !file_sectors)
+      return 0;
+
+    u64 countA = sb_first_sector / file_sectors;
+    u64 countB = (sb_second_sector - sb_first_sector - 1) / file_sectors;
+    u64 countC = (disk_secs - sb_second_sector - 1) / file_sectors;
 
     return countA + countB + countC;
 }
@@ -113,8 +122,25 @@ static void sfs_init_superblock(struct simplefs_super_disk *sb, u64 disk_secs)
     sb->disk_sectors = cpu_to_le64(disk_secs);
     sb->sb_first_sector = cpu_to_le64(sb_first_sector);
     sb->sb_second_sector = cpu_to_le64(sb_second_sector);
-    sb->file_count = cpu_to_le64(sfs_calc_file_count(disk_secs));
+    sb->file_count = cpu_to_le64(sfs_calc_file_count(disk_secs, max_file_sectors));
     sb->checksum = cpu_to_le32(sfs_calc_super_checksum(sb));
+}
+
+static bool sfs_is_sector_empty(struct super_block *sb, sector_t sec)
+{
+    struct buffer_head *bh = sb_bread(sb, sec);
+    if (!bh)
+        return false;
+
+    bool empty = true;
+    for (int i = 0; i < SIMPLEFS_SECTOR_SIZE; i++) {
+        if (bh->b_data[i] != 0) {
+            empty = false;
+            break;
+        }
+    }
+    brelse(bh);
+    return empty;
 }
 
 static int sfs_load_superblock(struct super_block *sb,
@@ -132,22 +158,32 @@ static int sfs_load_superblock(struct super_block *sb,
     primary_res = sfs_read_sb_sector(sb, sb_first_sector, &sbi->disk_super);
     backup_res = sfs_read_sb_sector(sb, sb_second_sector, backup);
 
-    if (primary_res < 0 && backup_res < 0) {
-        ret = primary_res;
-        goto out_free;
+    if (primary_res > 0)
+        goto sb_ready;
+
+    if (backup_res > 0) {
+        sbi->disk_super = *backup;
+        goto sb_ready;
     }
 
-    if (primary_res <= 0) {
-        if (backup_res > 0) {
-            sbi->disk_super = *backup;
-        } else if (primary_res == 0 && backup_res == 0) {
+    if (primary_res == 0 && backup_res == 0) {
+        if (sfs_is_sector_empty(sb, sb_first_sector) &&
+            sfs_is_sector_empty(sb, sb_second_sector))
+        {
             sfs_init_superblock(&sbi->disk_super, disk_secs);
-        } else {
-            ret = (primary_res < 0) ? primary_res : backup_res;
+            goto sb_ready;
+        }
+        else
+        {
+            ret = -EUCLEAN;
             goto out_free;
         }
     }
 
+    ret = (primary_res < 0) ? primary_res : backup_res;
+    goto out_free;
+
+sb_ready:
     ret = sfs_write_sb_sector(sb, sb_first_sector, &sbi->disk_super);
     if (ret)
         goto out_free;
@@ -220,7 +256,7 @@ static int sfs_get_file_info_by_idx(struct simplefs_sb_info *sbi, u64 idx,
                                     struct simplefs_file_info *out)
 {
     u32 sectors = sbi->file_sectors;
-    u64 total_files = sfs_calc_file_count(sbi->disk_sectors);
+    u64 total_files = sfs_calc_file_count(sbi->disk_sectors, sectors);
 
     if (idx >= total_files)
         return -ENOENT;
@@ -242,7 +278,10 @@ static int sfs_get_file_info_by_idx(struct simplefs_sb_info *sbi, u64 idx,
     out->ino = idx + 2;
     out->start_sector = start;
     out->sectors = sectors;
-    snprintf(out->name, sizeof(out->name), "f%llu", (unsigned long long)(idx + 1));
+
+    int len = snprintf(out->name, sizeof(out->name), "f%llu", (unsigned long long)(idx + 1));
+    if (len < 0 || len > sbi->max_name_len)
+        return -ENAMETOOLONG;
 
     return 0;
 }
@@ -421,7 +460,7 @@ static int sfs_zero_all_files(struct super_block *sb)
         ret = sfs_get_file_info_by_idx(sbi, i, &finfo);
 
         if (ret)
-            continue;
+            break;
 
         ret = sfs_zero_one_file(sb, &finfo);
         if (ret)
@@ -490,30 +529,39 @@ static long sfs_ioctl_get_hashes(struct super_block *sb, unsigned long arg)
 static long sfs_ioctl_get_mapping(struct super_block *sb, unsigned long arg)
 {
     struct simplefs_sb_info *sbi = sb->s_fs_info;
-    struct simplefs_ioctl_mapping map;
+    struct simplefs_ioctl_mapping *map;
     struct simplefs_file_info finfo;
     u64 idx;
     int ret;
 
-    if (copy_from_user(&map, (void __user *)arg, sizeof(map)))
+    map = kzalloc(sizeof(*map), GFP_KERNEL);
+    if (!map)
+        return -ENOMEM;
+
+    if (copy_from_user(map, (void __user *)arg, sizeof(*map))) {
+        kfree(map);
         return -EFAULT;
+    }
 
-    map.name[NAME_MAX] = '\0';
+    map->name[NAME_MAX] = '\0';
 
-    if (sfs_parse_filename_to_idx(map.name, strlen(map.name), &idx)) {
+    if (sfs_parse_filename_to_idx(map->name, strlen(map->name), &idx)) {
         ret = sfs_get_file_info_by_idx(sbi, idx, &finfo);
-        
-        if (ret == 0 && strcmp(map.name, finfo.name) == 0) {
-            map.start_sector = finfo.start_sector;
-            map.sectors = finfo.sectors;
-            map.reserved = 0;
+        if (ret == 0 && strcmp(map->name, finfo.name) == 0) {
+            map->start_sector = finfo.start_sector;
+            map->sectors = finfo.sectors;
+            map->reserved = 0;
 
-            if (copy_to_user((void __user *)arg, &map, sizeof(map)))
+            if (copy_to_user((void __user *)arg, map, sizeof(*map))) {
+                kfree(map);
                 return -EFAULT;
+            }
+            kfree(map);
             return 0;
         }
     }
 
+    kfree(map);
     return -ENOENT;
 }
 
@@ -526,18 +574,23 @@ static long sfs_file_ioctl(struct file *file, unsigned int cmd, unsigned long ar
         return sfs_zero_all_files(sb);
 
     case SIMPLEFS_IOCTL_ERASE:
-        {
-            struct simplefs_sb_info *sbi = sb->s_fs_info;
-            int ret = sfs_zero_all_files(sb);
-            if (ret)
-                return ret;
-            ret = sfs_zero_one_sector(sb,
-                        le64_to_cpu(sbi->disk_super.sb_first_sector));
-            if (ret)
-                return ret;
-            return sfs_zero_one_sector(sb,
-                        le64_to_cpu(sbi->disk_super.sb_second_sector));
-        }
+    {
+        struct simplefs_sb_info *sbi = sb->s_fs_info;
+        int ret = sfs_zero_all_files(sb);
+        if (ret)
+            return ret;
+        ret = sfs_zero_one_sector(sb, sb_first_sector);
+        if (ret)
+            return ret;
+        ret = sfs_zero_one_sector(sb, sb_second_sector);
+        if (ret)
+            return ret;
+
+        sbi->file_count = 0;
+        sbi->disk_sectors = 0;
+        shrink_dcache_sb(sb);
+        return 0;
+    }
 
     case SIMPLEFS_IOCTL_HASHES:
         return sfs_ioctl_get_hashes(sb, arg);
@@ -562,10 +615,6 @@ static int sfs_fill_super(struct super_block *sb, void *data, int silent)
     struct inode *root_inode;
     u64 disk_total_sectors;
     int ret;
-
-    if (sb_first_sector == sb_second_sector || !max_file_sectors ||
-        max_filename_len < 2 || max_filename_len > NAME_MAX)
-        return -EINVAL;
 
     if (!sb_set_blocksize(sb, SIMPLEFS_SECTOR_SIZE))
         return -EINVAL;
