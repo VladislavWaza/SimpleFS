@@ -194,7 +194,7 @@ static int sfs_build_file_table(struct simplefs_sb_info *sbi)
     sector_t cur_sec = 0;
     u64 idx = 0;
 
-    sbi->files = kcalloc(sbi->file_count, sizeof(*sbi->files), GFP_KERNEL);
+    sbi->files = kvcalloc(sbi->file_count, sizeof(*sbi->files), GFP_KERNEL);
     if (!sbi->files && sbi->file_count)
         return -ENOMEM;
 
@@ -528,7 +528,7 @@ static long sfs_file_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 static void sfs_put_super(struct super_block *sb)
 {
     struct simplefs_sb_info *sbi = sb->s_fs_info;
-    kfree(sbi->files);
+    kvfree(sbi->files);
     kfree(sbi);
 }
 
@@ -583,7 +583,7 @@ static int sfs_fill_super(struct super_block *sb, void *data, int silent)
     return 0;
 
 err_cleanup:
-    kfree(sbi->files);
+    kvfree(sbi->files);
     kfree(sbi);
     sb->s_fs_info = NULL;
     return ret;
